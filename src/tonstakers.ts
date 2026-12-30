@@ -79,6 +79,25 @@ export interface MultisigOrderAction {
   amount: bigint;
 }
 
+/** One action of an order, as the multisig will run it. */
+export interface MultisigOrderActionDetails {
+  /**
+   * "message" sends a message, "update_params" changes the signers, proposers
+   * or threshold, "unknown" is anything else, also a message that makes the
+   * multisig run one more order.
+   */
+  type: "message" | "update_params" | "unknown";
+  destination: Address | null;
+  /**
+   * Nanotons the message carries, before network fees. Null when the message
+   * does not fix the sum, e.g. takes the whole remaining balance (`sendMode`).
+   */
+  amount: bigint | null;
+  sendMode: number | null;
+  /** Base64 BoC of the action, or of the whole order if it can't be split. */
+  raw: string | null;
+}
+
 export interface MultisigOrderInfo {
   orderAddress: Address;
   multisigAddress: Address;
@@ -93,7 +112,13 @@ export interface MultisigOrderInfo {
   expired: boolean;
   canApprove: boolean;
   signerIndex: number | null;
+  /**
+   * Set only if the whole order is one stake or one unstake for this multisig.
+   * Null means the order does something else: warn the signer, show `actions`.
+   */
   action: MultisigOrderAction | null;
+  /** Every action of the order. Never empty. */
+  actions: MultisigOrderActionDetails[];
 }
 
 export interface MultisigOrderOptions {
@@ -1039,6 +1064,7 @@ class Tonstakers extends EventTarget {
       canApprove,
       signerIndex,
       action,
+      actions: Tonstakers.describeOrderActions(orderCell, multisig),
     };
   }
 
@@ -1051,7 +1077,8 @@ class Tonstakers extends EventTarget {
       const res = await this.client.blockchain.execGetMethodForBlockchainAccount(
         multisig.toString(),
         "get_order_address",
-        { args: [seqno.toString()] },
+        // Hex: the API rejects a long number in decimal.
+        { args: [`0x${seqno.toString(16)}`] },
       );
       if (!res.success || res.exit_code !== 0 || res.stack.length < 1) {
         return false;
@@ -1060,6 +1087,97 @@ class Tonstakers extends EventTarget {
     } catch {
       return false;
     }
+  }
+
+  /**
+   * Returns the action cells in the order the multisig runs them. Throws if a
+   * part of the order can't be read.
+   */
+  private static loadOrderActions(orderCell: Cell): Cell[] {
+    if (!Tonstakers.isReadableDict(orderCell, 8)) {
+      throw new Error("The order has parts that can't be read.");
+    }
+    const dict = Dictionary.loadDirect(
+      Dictionary.Keys.Uint(8),
+      Dictionary.Values.Cell(),
+      orderCell,
+    );
+    return [...dict.keys()].sort((a, b) => a - b).map((k) => dict.get(k)!);
+  }
+
+  /**
+   * Dictionary.loadDirect skips exotic branches silently and has no limit of
+   * depth, so check the tree first: a fork has two refs, an action has one, and
+   * there are no more levels of forks than bits in the key.
+   */
+  private static isReadableDict(node: Cell, keyBits: number): boolean {
+    if (node.isExotic || node.refs.length > 2) return false;
+    if (node.refs.length < 2) return true;
+    return (
+      keyBits > 0 &&
+      node.refs.every((r) => Tonstakers.isReadableDict(r, keyBits - 1))
+    );
+  }
+
+  private static describeOrderActions(
+    orderCell: Cell | null,
+    multisig: Address,
+  ): MultisigOrderActionDetails[] {
+    try {
+      return Tonstakers.loadOrderActions(orderCell!).map((action) =>
+        Tonstakers.describeOrderAction(action, multisig),
+      );
+    } catch {
+      return [Tonstakers.unknownOrderAction(orderCell)];
+    }
+  }
+
+  private static describeOrderAction(
+    action: Cell,
+    multisig: Address,
+  ): MultisigOrderActionDetails {
+    const unknown = Tonstakers.unknownOrderAction(action);
+    try {
+      const slice = action.beginParse();
+      const op = slice.loadUint(32);
+      if (op === MULTISIG.ACTION_UPDATE_PARAMS) {
+        return { ...unknown, type: "update_params" };
+      }
+      if (op !== MULTISIG.ACTION_SEND_MESSAGE) return unknown;
+      const sendMode = slice.loadUint(8);
+      const { info, body } = loadMessageRelaxed(slice.loadRef().beginParse());
+      if (info.type !== "internal") return unknown;
+      if (info.value.other && info.value.other.size > 0) return unknown;
+      if (info.dest.equals(multisig) && body.bits.length >= 32) {
+        const bodyOp = body.beginParse().loadUint(32);
+        if (bodyOp === MULTISIG.OP_EXECUTE_INTERNAL) return unknown;
+      }
+      const carriesRest =
+        sendMode &
+        (SendMode.CARRY_ALL_REMAINING_BALANCE |
+          SendMode.CARRY_ALL_REMAINING_INCOMING_VALUE);
+      return {
+        ...unknown,
+        type: "message",
+        destination: info.dest,
+        amount: carriesRest ? null : info.value.coins,
+        sendMode,
+      };
+    } catch {
+      return unknown;
+    }
+  }
+
+  private static unknownOrderAction(
+    cell: Cell | null,
+  ): MultisigOrderActionDetails {
+    return {
+      type: "unknown",
+      destination: null,
+      amount: null,
+      sendMode: null,
+      raw: cell && cell.toBoc().toString("base64"),
+    };
   }
 
   /**
@@ -1074,16 +1192,10 @@ class Tonstakers extends EventTarget {
     multisig: Address,
   ): Promise<MultisigOrderAction | null> {
     try {
-      const dict = Dictionary.loadDirect(
-        Dictionary.Keys.Uint(8),
-        Dictionary.Values.Cell(),
-        orderCell,
-      );
-      if (dict.size !== 1) return null;
-      const first = dict.get(0);
-      if (!first) return null;
+      const actions = Tonstakers.loadOrderActions(orderCell);
+      if (actions.length !== 1) return null;
 
-      const slice = first.beginParse();
+      const slice = actions[0].beginParse();
       if (slice.loadUint(32) !== MULTISIG.ACTION_SEND_MESSAGE) return null;
       if (slice.loadUint(8) !== SendMode.PAY_GAS_SEPARATELY) return null;
       const msgCell = slice.loadRef();
@@ -1091,6 +1203,7 @@ class Tonstakers extends EventTarget {
 
       const msg = loadMessageRelaxed(msgCell.beginParse());
       if (msg.info.type !== "internal") return null;
+      if (!msg.info.bounce) return null; // a refused stake would not come back
       if (msg.init) return null;
       if (msg.info.value.other && msg.info.value.other.size > 0) return null;
       const dest = msg.info.dest;
@@ -1113,6 +1226,8 @@ class Tonstakers extends EventTarget {
       }
 
       if (bodyOp === CONTRACT.PAYLOAD_UNSTAKE) {
+        // Anything above the fee would leave without being mentioned.
+        if (innerValue > toNano(CONTRACT.UNSTAKE_FEE_RES)) return null;
         bodySlice.loadUint(64); // query_id
         const amount = bodySlice.loadCoins();
         const responseAddress = bodySlice.loadMaybeAddress();

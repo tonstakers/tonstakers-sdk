@@ -211,6 +211,30 @@ for (const nft of activeWithdrawals) {
 }
 ```
 
+### Reading Multisig Orders
+
+`getMultisigPendingOrders()` returns the orders of a multisig that wait for approvals. An order can hold any number of actions of any kind, so show signers all of them before they approve:
+
+```javascript
+const orders = await tonstakers.getMultisigPendingOrders(multisigAddress);
+
+for (const order of orders) {
+  // Set only if the whole order is one stake or one unstake for this multisig
+  if (order.action) {
+    console.log(order.action.kind, fromNano(order.action.amount));
+    continue;
+  }
+
+  // Anything else: warn the signer and list every action
+  for (const { type, destination, amount, sendMode, raw } of order.actions) {
+    // type: "message" | "update_params" | "unknown"
+    // amount: bigint (in nanoton), null if the message does not fix the sum
+    // raw: base64 BoC of the action
+    console.log(type, destination?.toString(), amount, sendMode, raw);
+  }
+}
+```
+
 ### Fee Summary
 
 | Operation | Extra cost |

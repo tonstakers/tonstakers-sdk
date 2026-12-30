@@ -22,9 +22,28 @@ export declare interface MultisigData {
     proposerIndex: number | null;
 }
 
-declare interface MultisigOrderAction {
+export declare interface MultisigOrderAction {
     kind: MultisigOrderActionKind;
     amount: bigint;
+}
+
+/** One action of an order, as the multisig will run it. */
+export declare interface MultisigOrderActionDetails {
+    /**
+     * "message" sends a message, "update_params" changes the signers, proposers
+     * or threshold, "unknown" is anything else, also a message that makes the
+     * multisig run one more order.
+     */
+    type: "message" | "update_params" | "unknown";
+    destination: Address | null;
+    /**
+     * Nanotons the message carries, before network fees. Null when the message
+     * does not fix the sum, e.g. takes the whole remaining balance (`sendMode`).
+     */
+    amount: bigint | null;
+    sendMode: number | null;
+    /** Base64 BoC of the action, or of the whole order if it can't be split. */
+    raw: string | null;
 }
 
 declare type MultisigOrderActionKind = "stake" | "unstake";
@@ -43,7 +62,13 @@ export declare interface MultisigOrderInfo {
     expired: boolean;
     canApprove: boolean;
     signerIndex: number | null;
+    /**
+     * Set only if the whole order is one stake or one unstake for this multisig.
+     * Null means the order does something else: warn the signer, show `actions`.
+     */
     action: MultisigOrderAction | null;
+    /** Every action of the order. Never empty. */
+    actions: MultisigOrderActionDetails[];
 }
 
 export declare interface MultisigOrderOptions {
@@ -142,6 +167,20 @@ export declare class Tonstakers extends EventTarget {
      */
     private readOrderData;
     private isGenuineOrder;
+    /**
+     * Returns the action cells in the order the multisig runs them. Throws if a
+     * part of the order can't be read.
+     */
+    private static loadOrderActions;
+    /**
+     * Dictionary.loadDirect skips exotic branches silently and has no limit of
+     * depth, so check the tree first: a fork has two refs, an action has one, and
+     * there are no more levels of forks than bits in the key.
+     */
+    private static isReadableDict;
+    private static describeOrderActions;
+    private static describeOrderAction;
+    private static unknownOrderAction;
     /**
      * Describes an order only if it has exactly the shape the SDK itself
      * builds: a single send-message action to the staking contract (stake) or

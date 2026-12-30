@@ -7,7 +7,8 @@
   "main": "dist/tonstakers-sdk.min.js",
   "types": "dist/tonstakers-sdk.d.ts",
   "scripts": {
-    "build": "tsc && vite build"
+    "build": "tsc && vite build",
+    "test": "tsc -p tsconfig.test.json && node --test .test-build/test/*.test.js"
   },
   "keywords": [
     "tonstakers",

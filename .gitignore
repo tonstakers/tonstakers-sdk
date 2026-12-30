@@ -1,6 +1,7 @@
 .anchor
 .DS_Store
 node_modules
+.test-build
 .vscode
 *.tgz
 yarn-error.log
